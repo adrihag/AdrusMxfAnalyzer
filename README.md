@@ -12,7 +12,20 @@ Outil en ligne de commande qui contrôle l'intégrité d'un fichier **MXF** et p
 `ffmpeg` et `ffprobe` doivent être dans le `PATH`, sinon : `--tools-dir "C:\chemin\vers\ffmpeg\bin"`.
 La structure MXF (partitions, index, essence) est lue directement par le script, sans MXFInspect.
 
-## Utilisation
+## Installation automatique (Windows, sans droits administrateur)
+
+Double-cliquer sur `install.cmd` (ou `powershell -ExecutionPolicy Bypass -File install.ps1`). Le script :
+
+1. cherche Python 3.8+ ; sinon l'installe avec `winget install Python.Python.3.12 --scope user` ;
+2. cherche `ffmpeg`/`ffprobe` ; sinon `winget install Gyan.FFmpeg`, puis en dernier recours télécharge le build « essentials » de gyan.dev ;
+3. copie l'outil dans `%LOCALAPPDATA%\AdrusMxfAnalyzer` et génère un lanceur `analyze.cmd` (chemins figés) ;
+4. ajoute au **clic droit sur les fichiers `.mxf`** (clé `HKCU`, aucun droit admin) : « Analyser avec AdrusMxfAnalyzer » et « analyse rapide (sans décodage) ».
+
+Sous Windows 11, l'entrée est dans « Afficher plus d'options » (ou Maj + clic droit). Le rapport HTML est écrit à côté du MXF et s'ouvre automatiquement.
+Prérequis machine vierge : Windows 10/11 avec `winget` (App Installer) ; sans winget, le script le signale et indique le lien de Python.
+Options : `-NoContextMenu` (sans clic droit) · `-Uninstall` (retire le menu et le dossier ; Python et ffmpeg sont conservés).
+
+## Utilisation en ligne de commande
 
 ```
 python AdrusMxfAnalyzer.py fichier.mxf [-o dossier_sortie] [--no-decode] [--no-hash] [--tools-dir DIR]
@@ -20,6 +33,7 @@ python AdrusMxfAnalyzer.py fichier.mxf [-o dossier_sortie] [--no-decode] [--no-h
 
 - `-o` : dossier du rapport (défaut : à côté du MXF) → `<nom>_rapport.html` et `<nom>_rapport.json`
 - `--no-decode` : saute le décodage complet (beaucoup plus rapide, moins exhaustif)
+- `--open` : ouvre le rapport à la fin
 - `--no-hash` : saute le SHA-256 (sinon inclus dans le rapport pour identifier le fichier)
 
 Code de sortie : `0` intègre · `1` avec réserves · `2` anomalies (utilisable en script/CI).

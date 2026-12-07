@@ -658,6 +658,7 @@ def main():
     ap.add_argument("-o", "--output", help="dossier de sortie (defaut : a cote du fichier)")
     ap.add_argument("--no-decode", action="store_true", help="saute le decodage complet (plus rapide)")
     ap.add_argument("--no-hash", action="store_true", help="saute le calcul SHA-256")
+    ap.add_argument("--open", action="store_true", help="ouvre le rapport HTML a la fin")
     ap.add_argument("--tools-dir", help="dossier contenant ffmpeg et ffprobe")
     a = ap.parse_args()
     if not os.path.isfile(a.file):
@@ -707,6 +708,12 @@ def main():
         if c["level"] in (FAIL, WARN):
             print("  [%s] %s : %s" % (c["level"], c["category"], c["title"]))
     print("Rapport : %s.html" % base)
+    if a.open:
+        try:
+            os.startfile(base + ".html")
+        except AttributeError:
+            import webbrowser
+            webbrowser.open("file://" + os.path.abspath(base + ".html"))
     sys.exit({OK: 0, WARN: 1, FAIL: 2}[v])
 
 
