@@ -38,11 +38,11 @@ class Report:
         self.info = {}
         self.tables = {}
 
-    def check(self, level, cat, title, detail=""):
-        self.checks.append(dict(level=level, category=cat, title=title, detail=detail))
+    def check(self, level, cat, title, detail="", tag=None):
+        self.checks.append(dict(level=level, category=cat, title=title, detail=detail, tag=tag))
 
-    def issue(self, cat, msg, time_s=None, tc=None, offset=None):
-        self.issues.append(dict(category=cat, message=msg, time=time_s, timecode=tc, offset=offset))
+    def issue(self, cat, msg, time_s=None, tc=None, offset=None, tag=None):
+        self.issues.append(dict(category=cat, message=msg, time=time_s, timecode=tc, offset=offset, tag=tag))
 
     def verdict(self):
         levels = {c["level"] for c in self.checks}
@@ -208,7 +208,7 @@ def analyze_structure(path, rep, progress):
                 n=len(partitions), kind=PART_KIND[key[13]], status=key[14], offset=pos - base,
                 major=major, minor=minor, kag=kag, this=this_p, prev=prev_p, footer=foot_p,
                 hdr_bytes=hdr_bc, idx_bytes=idx_bc, idx_sid=idx_sid, body_sid=body_sid,
-                body_offset=body_off, op=v[64:80].hex()))
+                body_offset=body_off, op=v[64:80].hex(), pics=0))
         elif key[:16] == INDEX_KEY or (key[:13] == INDEX_KEY[:13] and key[13] == 0x10):
             f.seek(vpos)
             ls = parse_local_set(f.read(ln))
@@ -237,6 +237,8 @@ def analyze_structure(path, rep, progress):
                 if first_pic_track is None:
                     first_pic_track = tid
                 if tid == first_pic_track:
+                    if partitions:
+                        partitions[-1]["pics"] += 1
                     if cur is not None:
                         packages.append(cur)
                     cur = dict(offset=pos - base, tracks=set())
@@ -369,6 +371,7 @@ def evaluate_structure(s, rep, fps):
     if segs:
         valid = sorted([x for x in segs if x[0] is not None])
         total = sum(x[1] for x in valid)
+        s["idx_total"] = total
         if total > 0:
             gaps = 0
             for a, b in zip(valid, valid[1:]):
@@ -381,6 +384,7 @@ def evaluate_structure(s, rep, fps):
                 rep.check(FAIL, "Index", "Index: %d edit units, essence: %d pictures" % (total, s["pic_count"]),
                           "The index table does not exactly cover the pictures present: missing pictures or wrong index.")
                 rep.issue("Index", "Index (%d) != number of pictures (%d)" % (total, s["pic_count"]))
+                s["index_mismatch"] = True
             elif not gaps:
                 rep.check(OK, "Index", "Continuous index: %d segments covering %d edit units" % (len(segs), total))
         else:
@@ -388,6 +392,29 @@ def evaluate_structure(s, rep, fps):
     else:
         rep.check(WARN, "Index", "No index table found",
                   "Without an index, seeking in the file is slow or impossible in some tools.")
+    # --- missing frames measured on the essence itself (independent of ffprobe timestamps)
+    pc = s["pic_count"]
+    expected = s.get("idx_total") or int(round(rep.info.get("duration", 0) * fps))
+    if pc and expected and pc != expected:
+        if pc < expected:
+            rep.check(FAIL, "Essence", "%d frame(s) missing: %d expected, %d present in the file" % (expected - pc, expected, pc),
+                      "The expected count comes from the index table (or the declared duration). Where possible, the affected "
+                      "body partitions are listed in the issue list.")
+        else:
+            rep.check(WARN, "Essence", "%d extra frame(s): %d expected, %d present in the file" % (pc - expected, expected, pc))
+    tcs = rep.info.get("tc_start", [0, False])
+    bodies = [p for p in parts if p.get("pics")]
+    if len(bodies) > 2:
+        from collections import Counter
+        m = Counter(p["pics"] for p in bodies[:-1]).most_common(1)[0][0]
+        for i, p in enumerate(bodies[:-1]):
+            if p["pics"] != m:
+                start = i * m
+                tc = frames_to_tc(start + tcs[0], fps, tcs[1])
+                diff = m - p["pics"]
+                rep.issue("Essence", "Body partition #%d holds %d frames instead of %d: about %d frame(s) %s in this partition "
+                          "(partition starts around timecode %s)" % (p["n"], p["pics"], m, abs(diff), "missing" if diff > 0 else "extra", tc),
+                          time_s=start / fps, tc=tc, offset=p["offset"])
     prow = [[p["n"], p["kind"], PART_STATUS.get(p["status"], p["status"]), p["offset"], "%d.%d" % (p["major"], p["minor"]),
              p["body_sid"], p["idx_sid"]] for p in parts]
     rep.tables["Partitions"] = (["#", "Type", "State", "Offset", "Version", "BodySID", "IndexSID"], prow)
@@ -427,6 +454,7 @@ def analyze_streams(path, ffprobe, rep, progress):
             tc = src["timecode"]
             break
     startf, drop = (tc_to_frames(tc, fps) if tc else (0, False))
+    rep.info["tc_start"] = [startf, drop]
     rep.info.update(video="%s %sx%s %s fps %s" % (v.get("codec_name"), v.get("width"), v.get("height"), v.get("r_frame_rate"), v.get("field_order", "")),
                     audio_streams=len(auds), start_timecode=tc or "(not found, 00:00:00:00 assumed)")
     if tc:
@@ -462,15 +490,15 @@ def analyze_streams(path, ffprobe, rep, progress):
             miss = int(round(d / period)) - 1
             missing_total += miss
             rep.issue("Video", "%d missing frame(s) between %s and %s" % (miss, human_time(a), human_time(b)),
-                      time_s=a + period, tc=tcat(a + period))
+                      time_s=a + period, tc=tcat(a + period), tag="pts")
         elif d < period * 0.5:
             dup += 1
-            rep.issue("Video", "Duplicate timestamp / frames too close together at %s" % human_time(b), time_s=b, tc=tcat(b))
+            rep.issue("Video", "Duplicate timestamp / frames too close together at %s" % human_time(b), time_s=b, tc=tcat(b), tag="pts")
     if missing_total:
         rep.check(FAIL, "Video", "%d missing frame(s) detected (PTS gaps)" % missing_total,
-                  "Video temporal continuity is broken. Exact positions (timecode) are in the issue list.")
+                  "Video temporal continuity is broken. Exact positions (timecode) are in the issue list.", tag="pts")
     if dup:
-        rep.check(FAIL, "Video", "%d duplicate timestamp(s)" % dup)
+        rep.check(FAIL, "Video", "%d duplicate timestamp(s)" % dup, tag="pts")
     if not missing_total and not dup:
         rep.check(OK, "Video", "Perfect video continuity: %d frames, no PTS gap, no duplicate" % n)
     dts = [float(p["dts_time"]) for p in vp if "dts_time" in p]
@@ -670,6 +698,14 @@ def main():
     s = analyze_structure(a.file, rep, progress)
     if s:
         evaluate_structure(s, rep, fps)
+        if s.get("index_mismatch"):
+            n_pts = sum(1 for i in rep.issues if i.get("tag") == "pts")
+            if n_pts:
+                rep.issues = [i for i in rep.issues if i.get("tag") != "pts"]
+                rep.checks = [c for c in rep.checks if c.get("tag") != "pts"]
+                rep.check(INFO, "Video", "PTS-gap analysis not used (%d apparent gap(s) ignored)" % n_pts,
+                          "ffprobe derives timestamps from the index table, which does not match the essence in this file, so PTS gaps "
+                          "would be misleading. Missing frames are measured directly on the essence (see the Essence checks).")
         vp = rep.info.get("video_packets")
         if vp and s.get("pic_count") and vp != s["pic_count"]:
             rep.check(FAIL, "Essence", "Pictures in the MXF essence (%d) != pictures seen by ffprobe (%d)" % (s["pic_count"], vp))

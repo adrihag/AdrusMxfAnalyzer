@@ -43,9 +43,9 @@ Exit code: `0` intact / `1` intact with reservations / `2` anomalies (usable in 
 | Area | Checks |
 |---|---|
 | **Structure** | complete KLV walk, truncation, unreadable bytes, partitions (header/body/footer, closed/complete state, `ThisPartition`/`PreviousPartition` chaining, `FooterPartition`), Random Index Pack |
-| **Essence** | number of picture/sound elements per track, location of the content package where a track is missing, zero-length elements |
+| **Essence** | frames missing vs the index/declared duration, located by body partition; number of picture/sound elements per track, location of the content package where a track is missing, zero-length elements |
 | **Index** | segments present, continuity, total edit units = number of pictures |
-| **Video** | missing frames (PTS gaps, with timecode), duplicates, DTS, frame count vs duration, abnormally small frames, corrupt packets |
+| **Video** | missing frames (PTS gaps, with timecode; skipped when the index is inconsistent), duplicates, DTS, frame count vs duration, abnormally small frames, corrupt packets |
 | **Audio** | continuity of each track (gaps/overlaps), duration aligned with the video |
 | **Decoding** | full decode of all tracks, ffmpeg errors, decoded frames = frames present |
 
