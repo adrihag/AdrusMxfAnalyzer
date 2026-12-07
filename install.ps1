@@ -1,8 +1,8 @@
-# AdrusMxfAnalyzer - installation sur une machine Windows vierge (sans droits administrateur).
-#   - verifie / installe Python 3 et ffmpeg (winget, sinon telechargement direct pour ffmpeg)
-#   - copie l'outil dans %LOCALAPPDATA%\AdrusMxfAnalyzer
-#   - ajoute le clic droit sur les fichiers .mxf (HKCU, sans admin)
-# Usage :  powershell -ExecutionPolicy Bypass -File install.ps1 [-Uninstall] [-NoContextMenu]
+# AdrusMxfAnalyzer - installation on a clean Windows machine (no administrator rights needed).
+#   - checks / installs Python 3 and ffmpeg (winget, else direct download for ffmpeg)
+#   - copies the tool to %LOCALAPPDATA%\AdrusMxfAnalyzer
+#   - adds the right-click menu on .mxf files (HKCU, no admin)
+# Usage:  powershell -ExecutionPolicy Bypass -File install.ps1 [-Uninstall] [-NoContextMenu]
 param([switch]$Uninstall, [switch]$NoContextMenu)
 
 $ErrorActionPreference = 'Stop'
@@ -21,13 +21,13 @@ function Refresh-Path {
 if ($Uninstall) {
     foreach ($v in $Verbs) { Remove-Item (Join-Path $MenuKey $v) -Recurse -Force -ErrorAction SilentlyContinue }
     Remove-Item $InstallDir -Recurse -Force -ErrorAction SilentlyContinue
-    Say 'Desinstalle (menu contextuel et dossier supprimes). Python et ffmpeg sont conserves.' 'Green'
+    Say 'Uninstalled (context menu and folder removed). Python and ffmpeg are kept.' 'Green'
     return
 }
 
 # ---------------------------------------------------------------- Python
 function Find-Python {
-    # ignore l'alias "python.exe" du Microsoft Store (il ouvre le Store au lieu de s'executer)
+    # ignore the Microsoft Store "python.exe" alias (it opens the Store instead of running)
     $cands = @()
     $py = Get-Command py.exe -ErrorAction SilentlyContinue
     if ($py) {
@@ -66,30 +66,30 @@ function Find-FfmpegDir {
 $hasWinget = [bool](Get-Command winget.exe -ErrorAction SilentlyContinue)
 $wingetArgs = @('--exact', '--silent', '--accept-package-agreements', '--accept-source-agreements')
 
-Say 'Recherche de Python...'
+Say 'Looking for Python...'
 $python = Find-Python
 if (-not $python) {
     if (-not $hasWinget) {
-        throw "Python 3.8+ est introuvable et winget n'est pas disponible. Installez Python depuis https://www.python.org/downloads/ (cochez 'Add to PATH') puis relancez ce script."
+        throw "Python 3.8+ was not found and winget is not available. Install Python from https://www.python.org/downloads/ (tick 'Add to PATH') then run this script again."
     }
-    Say 'Python absent : installation via winget (Python.Python.3.12)...' 'Yellow'
+    Say 'Python missing: installing via winget (Python.Python.3.12)...' 'Yellow'
     winget install --id Python.Python.3.12 --scope user @wingetArgs
     Refresh-Path
     $python = Find-Python
-    if (-not $python) { throw "Python a ete installe mais reste introuvable : fermez/rouvrez PowerShell et relancez ce script." }
+    if (-not $python) { throw "Python was installed but cannot be found: close and reopen PowerShell, then run this script again." }
 }
 Say "Python OK : $python" 'Green'
 
-Say 'Recherche de ffmpeg / ffprobe...'
+Say 'Looking for ffmpeg / ffprobe...'
 $ffdir = Find-FfmpegDir
 if (-not $ffdir -and $hasWinget) {
-    Say 'ffmpeg absent : installation via winget (Gyan.FFmpeg)...' 'Yellow'
+    Say 'ffmpeg missing: installing via winget (Gyan.FFmpeg)...' 'Yellow'
     winget install --id Gyan.FFmpeg @wingetArgs
     Refresh-Path
     $ffdir = Find-FfmpegDir
 }
 if (-not $ffdir) {
-    Say 'ffmpeg toujours absent : telechargement direct (gyan.dev, build essentials)...' 'Yellow'
+    Say 'ffmpeg still missing: direct download (gyan.dev, essentials build)...' 'Yellow'
     $zip = Join-Path $env:TEMP 'adrus_ffmpeg.zip'
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     Invoke-WebRequest 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip' -OutFile $zip -UseBasicParsing
@@ -98,41 +98,41 @@ if (-not $ffdir) {
     Remove-Item $zip -Force
     $ffdir = Find-FfmpegDir
 }
-if (-not $ffdir) { throw "Impossible d'installer ffmpeg automatiquement. Installez-le a la main (https://ffmpeg.org/download.html) puis relancez." }
+if (-not $ffdir) { throw "Could not install ffmpeg automatically. Install it manually (https://ffmpeg.org/download.html) then run this script again." }
 Say "ffmpeg OK : $ffdir" 'Green'
 
-# ---------------------------------------------------------------- copie de l'outil
-Say "Installation dans $InstallDir"
+# ---------------------------------------------------------------- copy the tool
+Say "Installing into $InstallDir"
 New-Item -ItemType Directory -Force $InstallDir | Out-Null
 Copy-Item (Join-Path $PSScriptRoot 'AdrusMxfAnalyzer.py') $InstallDir -Force
 
-# lanceur du menu contextuel : chemins absolus figes a l'installation
+# context menu launcher: absolute paths frozen at install time
 $launcher = @"
 @echo off
 chcp 65001 >nul
 set PYTHONUTF8=1
 title AdrusMxfAnalyzer
 echo.
-echo  AdrusMxfAnalyzer - analyse de : %~nx1
+echo  AdrusMxfAnalyzer - analyzing: %~nx1
 echo  ------------------------------------------------------------
 "$python" -I "$InstallDir\AdrusMxfAnalyzer.py" "%~1" -o "%~dp1." --tools-dir "$ffdir" --open %2
 set RC=%ERRORLEVEL%
 echo.
-if %RC%==0 echo  Resultat : fichier integre.
-if %RC%==1 echo  Resultat : integre avec reserves (voir le rapport).
-if %RC%==2 echo  Resultat : ANOMALIES detectees (voir le rapport).
-echo  Le rapport HTML est enregistre a cote du fichier MXF.
+if %RC%==0 echo  Result: file is intact.
+if %RC%==1 echo  Result: intact with reservations (see the report).
+if %RC%==2 echo  Result: ANOMALIES detected (see the report).
+echo  The HTML report is saved next to the MXF file.
 echo.
 pause
 "@
 Set-Content -Path (Join-Path $InstallDir 'analyze.cmd') -Value $launcher -Encoding ASCII
 
-# ---------------------------------------------------------------- menu contextuel
+# ---------------------------------------------------------------- context menu
 if (-not $NoContextMenu) {
-    Say 'Ajout au menu contextuel des fichiers .mxf...'
+    Say 'Adding to the .mxf context menu...'
     $items = @(
-        @{ Key = 'AdrusMxfAnalyzer';      Label = 'Analyser avec AdrusMxfAnalyzer';          Extra = '' },
-        @{ Key = 'AdrusMxfAnalyzerQuick'; Label = 'AdrusMxfAnalyzer - analyse rapide (sans decodage)'; Extra = ' --no-decode' }
+        @{ Key = 'AdrusMxfAnalyzer';      Label = 'Analyze with AdrusMxfAnalyzer';          Extra = '' },
+        @{ Key = 'AdrusMxfAnalyzerQuick'; Label = 'AdrusMxfAnalyzer - quick analysis (no decoding)'; Extra = ' --no-decode' }
     )
     foreach ($it in $items) {
         $k = Join-Path $MenuKey $it.Key
@@ -142,7 +142,7 @@ if (-not $NoContextMenu) {
         New-Item -Path "$k\command" -Force | Out-Null
         Set-ItemProperty -Path "$k\command" -Name '(default)' -Value ('"{0}\analyze.cmd" "%1"{1}' -f $InstallDir, $it.Extra)
     }
-    Say 'Clic droit sur un .mxf -> "Analyser avec AdrusMxfAnalyzer" (Windows 11 : "Afficher plus d''options" ou Maj+clic droit).' 'Green'
+    Say 'Right-click a .mxf -> "Analyze with AdrusMxfAnalyzer" (Windows 11: "Show more options" or Shift+right-click).' 'Green'
 }
 
-Say 'Installation terminee.' 'Green'
+Say 'Installation complete.' 'Green'

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""AdrusMxfAnalyzer - controle d'integrite d'un fichier MXF.
+"""AdrusMxfAnalyzer - MXF file integrity checker.
 
-Genere un rapport HTML (a transmettre au client) et un JSON (machine).
-Dependances : Python >= 3.8 (bibliotheque standard) + ffmpeg/ffprobe dans le PATH.
-Voir README.md.
+Generates an HTML report (to hand over to a customer) and a JSON report (machine readable).
+Dependencies: Python >= 3.8 (standard library only) + ffmpeg/ffprobe in the PATH.
+See README.md.
 """
 import argparse
 import datetime
@@ -25,16 +25,16 @@ INDEX_KEY = bytes.fromhex("060e2b34025301010d01020101100100")
 RIP_KEY = bytes.fromhex("060e2b34020501010d01020101110100")
 ESSENCE_PREFIX = bytes.fromhex("060e2b34010201010d010301")
 PART_KIND = {2: "Header", 3: "Body", 4: "Footer"}
-PART_STATUS = {1: "ouverte/incomplete", 2: "fermee/incomplete", 3: "ouverte/complete", 4: "fermee/complete"}
-ITEM_TYPE = {0x05: "Systeme (CP)", 0x14: "Systeme (GC)", 0x15: "Image", 0x16: "Son", 0x17: "Donnees", 0x18: "Compose"}
+PART_STATUS = {1: "open/incomplete", 2: "closed/incomplete", 3: "open/complete", 4: "closed/complete"}
+ITEM_TYPE = {0x05: "System (CP)", 0x14: "System (GC)", 0x15: "Picture", 0x16: "Sound", 0x17: "Data", 0x18: "Compound"}
 
 OK, INFO, WARN, FAIL = "OK", "INFO", "WARN", "FAIL"
 
 
 class Report:
     def __init__(self):
-        self.checks = []   # (level, category, title, detail)
-        self.issues = []   # dict(time, tc, offset, category, message)
+        self.checks = []   # dict(level, category, title, detail)
+        self.issues = []   # dict(category, message, time, timecode, offset)
         self.info = {}
         self.tables = {}
 
@@ -53,7 +53,7 @@ class Report:
         return OK
 
 
-# ---------------------------------------------------------------- utilitaires
+# ------------------------------------------------------------------ helpers
 def run(cmd, **kw):
     return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", **kw)
 
@@ -103,9 +103,9 @@ def tc_to_frames(tc, fps):
 
 
 def human_size(n):
-    for u in ("o", "Ko", "Mo", "Go", "To"):
-        if n < 1024 or u == "To":
-            return "%.2f %s" % (n, u) if u != "o" else "%d o" % n
+    for u in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or u == "TB":
+            return "%.2f %s" % (n, u) if u != "B" else "%d B" % n
         n /= 1024.0
 
 
@@ -113,7 +113,7 @@ def human_time(s):
     return "%02d:%02d:%06.3f" % (s // 3600, s // 60 % 60, s % 60)
 
 
-# ---------------------------------------------------------- analyse structure
+# ------------------------------------------------------- structure analysis
 def read_ber(f):
     b = f.read(1)
     if not b:
@@ -140,10 +140,10 @@ def parse_local_set(data):
 def analyze_structure(path, rep, progress):
     size = os.path.getsize(path)
     partitions, essence, index_segs = [], {}, []
-    packages = []          # ensemble de pistes vues par "content package"
+    packages = []          # set of tracks seen in each content package
     cur = None
     rip = None
-    junk = []              # zones illisibles
+    junk = []              # unreadable areas
     truncated = None
     first_pic_track = None
     f = open(path, "rb")
@@ -154,13 +154,13 @@ def analyze_structure(path, rep, progress):
             base = i
             break
     if base is None:
-        rep.check(FAIL, "Structure", "Aucune partition MXF trouvee en debut de fichier",
-                  "Les 64 premiers Ko ne contiennent pas de Partition Pack : le fichier n'est pas un MXF valide ou son debut est corrompu.")
-        rep.issue("Structure", "Pas de partition d'en-tete (header partition) en debut de fichier", offset=0)
+        rep.check(FAIL, "Structure", "No MXF partition found at the start of the file",
+                  "The first 64 KB do not contain a Partition Pack: the file is not a valid MXF or its beginning is corrupted.")
+        rep.issue("Structure", "No header partition at the start of the file", offset=0)
         f.close()
         return None
     if base:
-        rep.check(INFO, "Structure", "Run-in de %d octets avant la partition d'en-tete" % base)
+        rep.check(INFO, "Structure", "Run-in of %d bytes before the header partition" % base)
 
     pos = base
     last_report = time.time()
@@ -170,7 +170,7 @@ def analyze_structure(path, rep, progress):
         key = f.read(16)
         ln, lnlen = read_ber(f)
         if key[:4] != KLV_PREFIX or ln is None:
-            # KLV desynchronise : recherche du prochain en-tete KLV
+            # desynchronized KLV: look for the next KLV header
             start = pos
             found = None
             f.seek(pos + 1)
@@ -186,7 +186,7 @@ def analyze_structure(path, rep, progress):
                 chunk_pos += len(chunk)
             end = found if found is not None else size
             junk.append((start - base, end - start))
-            rep.issue("Structure", "Octets illisibles (KLV invalide) sur %d octets" % (end - start), offset=start - base)
+            rep.issue("Structure", "Unreadable bytes (invalid KLV) over %d bytes" % (end - start), offset=start - base)
             if found is None:
                 break
             pos = found
@@ -195,7 +195,7 @@ def analyze_structure(path, rep, progress):
         nkl += 1
         if vpos + ln > size:
             truncated = (pos - base, ln, size - vpos)
-            rep.issue("Structure", "Element KLV tronque : annonce %d octets, %d disponibles (fin de fichier prematuree)"
+            rep.issue("Structure", "Truncated KLV element: announces %d bytes, %d available (premature end of file)"
                       % (ln, size - vpos), offset=pos - base)
             break
 
@@ -224,7 +224,7 @@ def analyze_structure(path, rep, progress):
             pairs = [struct.unpack(">IQ", data[i:i + 12]) for i in range(0, len(data) - 4, 12)]
             rip = dict(offset=pos - base, pairs=pairs, total=struct.unpack(">I", data[-4:])[0] if len(data) >= 4 else None,
                        end=vpos + ln)
-        elif key[:12] == ESSENCE_PREFIX[:12] and key[12] in (0x15, 0x16, 0x17, 0x18):
+        elif key[:12] == ESSENCE_PREFIX and key[12] in (0x15, 0x16, 0x17, 0x18):
             tid = key[12:16].hex()
             e = essence.setdefault(tid, dict(item=ITEM_TYPE.get(key[12], "?"), count=0, bytes=0, first=pos - base, min=ln, max=ln))
             e["count"] += 1
@@ -232,7 +232,7 @@ def analyze_structure(path, rep, progress):
             e["min"] = min(e["min"], ln)
             e["max"] = max(e["max"], ln)
             if ln == 0:
-                rep.issue("Essence", "Element essence de taille 0 (piste %s)" % tid, offset=pos - base)
+                rep.issue("Essence", "Zero-length essence element (track %s)" % tid, offset=pos - base)
             if key[12] == 0x15:
                 if first_pic_track is None:
                     first_pic_track = tid
@@ -244,7 +244,7 @@ def analyze_structure(path, rep, progress):
                 cur["tracks"].add(tid)
         pos = vpos + ln
         if time.time() - last_report > 2:
-            progress("   structure : %d%%" % (pos * 100 // size))
+            progress("   structure: %d%%" % (pos * 100 // size))
             last_report = time.time()
     if cur is not None:
         packages.append(cur)
@@ -259,107 +259,99 @@ def evaluate_structure(s, rep, fps):
     base = s["base"]
     size = s["size"]
     if not parts:
-        rep.check(FAIL, "Partitions", "Aucune partition lisible")
+        rep.check(FAIL, "Partitions", "No readable partition")
         return
     kinds = [p["kind"] for p in parts]
     if kinds[0] != "Header":
-        rep.check(FAIL, "Partitions", "La premiere partition n'est pas une Header Partition", "Lue : %s" % kinds[0])
+        rep.check(FAIL, "Partitions", "The first partition is not a Header Partition", "Read: %s" % kinds[0])
     else:
-        rep.check(OK, "Partitions", "%d partitions lues (1 header, %d body, %d footer)"
+        rep.check(OK, "Partitions", "%d partitions read (1 header, %d body, %d footer)"
                   % (len(parts), kinds.count("Body"), kinds.count("Footer")))
-    # Header : etat
     h = parts[0]
     if h["status"] in (1, 2):
         rep.check(WARN, "Partitions", "Header partition %s" % PART_STATUS.get(h["status"]),
-                  "La partition n'a pas ete finalisee : l'ecriture du fichier a pu etre interrompue ou l'outil d'export ne l'a pas completee.")
-        rep.issue("Structure", "Header partition marquee %s" % PART_STATUS[h["status"]], offset=h["offset"])
+                  "The partition was not finalized: writing of the file may have been interrupted, or the export tool did not complete it.")
+        rep.issue("Structure", "Header partition marked %s" % PART_STATUS[h["status"]], offset=h["offset"])
     else:
         rep.check(OK, "Partitions", "Header partition %s" % PART_STATUS.get(h["status"], "?"))
-    # versions
     vers = {(p["major"], p["minor"]) for p in parts}
-    rep.check(INFO, "Partitions", "Version MXF : %s" % ", ".join("%d.%d" % v for v in sorted(vers)),
-              "Version majeure 1 ; mineure 2 = SMPTE 377-2004, mineure 3 = 377-2009. Une mineure 2 est ancienne mais lue par tous les outils courants "
-              "(MXFInspect l'affiche en avertissement). Ce n'est pas une erreur de contenu.")
-    # footer
+    rep.check(INFO, "Partitions", "MXF version: %s" % ", ".join("%d.%d" % v for v in sorted(vers)),
+              "Major version 1; minor 2 = SMPTE 377-2004, minor 3 = 377-2009. Minor 2 is old but read by all common tools "
+              "(MXFInspect shows it as a warning). This is not a content error.")
     foot = [p for p in parts if p["kind"] == "Footer"]
     if not foot:
-        rep.check(FAIL, "Partitions", "Footer partition absente",
-                  "Le fichier se termine sans partition de pied : il est tres probablement tronque (copie ou ecriture interrompue).")
-        rep.issue("Structure", "Footer partition absente (fichier probablement tronque)", offset=size - base)
+        rep.check(FAIL, "Partitions", "Footer partition missing",
+                  "The file ends without a footer partition: it is very likely truncated (interrupted copy or write).")
+        rep.issue("Structure", "Footer partition missing (file probably truncated)", offset=size - base)
     else:
-        rep.check(OK, "Partitions", "Footer partition presente a l'offset %d" % foot[-1]["offset"])
+        rep.check(OK, "Partitions", "Footer partition present at offset %d" % foot[-1]["offset"])
         if h["footer"] and h["footer"] != foot[-1]["offset"]:
-            rep.check(FAIL, "Partitions", "Offset du footer incoherent",
-                      "Header annonce %d, footer reel %d." % (h["footer"], foot[-1]["offset"]))
-            rep.issue("Structure", "FooterPartition de la header (%d) != footer reel (%d)" % (h["footer"], foot[-1]["offset"]))
+            rep.check(FAIL, "Partitions", "Inconsistent footer offset",
+                      "Header announces %d, actual footer at %d." % (h["footer"], foot[-1]["offset"]))
+            rep.issue("Structure", "Header FooterPartition (%d) != actual footer (%d)" % (h["footer"], foot[-1]["offset"]))
         elif not h["footer"]:
-            rep.check(WARN, "Partitions", "Header partition ne reference pas le footer (FooterPartition = 0)",
-                      "Frequent sur des fichiers ecrits en streaming ; certains lecteurs doivent alors reconstruire l'index.")
-    # chainage
+            rep.check(WARN, "Partitions", "Header partition does not reference the footer (FooterPartition = 0)",
+                      "Common for files written in streaming mode; some players then have to rebuild the index.")
     bad = 0
     prev = None
     for p in parts:
         if p["this"] != p["offset"]:
             bad += 1
-            rep.issue("Partitions", "Partition #%d : ThisPartition=%d mais offset reel=%d" % (p["n"], p["this"], p["offset"]),
+            rep.issue("Partitions", "Partition #%d: ThisPartition=%d but actual offset=%d" % (p["n"], p["this"], p["offset"]),
                       offset=p["offset"])
         if prev is not None and p["prev"] != prev["offset"]:
             bad += 1
-            rep.issue("Partitions", "Partition #%d : PreviousPartition=%d mais la precedente est a %d"
+            rep.issue("Partitions", "Partition #%d: PreviousPartition=%d but the previous one is at %d"
                       % (p["n"], p["prev"], prev["offset"]), offset=p["offset"])
         prev = p
     if bad:
-        rep.check(FAIL, "Partitions", "%d incoherence(s) de chainage des partitions" % bad,
-                  "Les pointeurs ThisPartition/PreviousPartition ne correspondent pas a l'emplacement reel : "
-                  "fichier recopie/edite sans mise a jour, ou corrompu. Voir la liste des problemes.")
+        rep.check(FAIL, "Partitions", "%d partition chaining inconsistency(ies)" % bad,
+                  "ThisPartition/PreviousPartition pointers do not match the actual location: file copied/edited without "
+                  "updating them, or corrupted. See the issue list.")
     else:
-        rep.check(OK, "Partitions", "Chainage ThisPartition / PreviousPartition coherent")
-    # RIP
+        rep.check(OK, "Partitions", "ThisPartition / PreviousPartition chaining is consistent")
     rip = s["rip"]
     if rip is None:
-        rep.check(WARN, "Random Index Pack", "Random Index Pack absent",
-                  "Facultatif, mais l'acces aleatoire (seek) sera plus lent dans certains lecteurs.")
+        rep.check(WARN, "Random Index Pack", "Random Index Pack missing",
+                  "Optional, but random access (seeking) will be slower in some players.")
     else:
         offs = {p["offset"] for p in parts}
         badp = [o for _, o in rip["pairs"] if o not in offs]
         if rip["end"] != size:
-            rep.check(WARN, "Random Index Pack", "Donnees apres le RIP", "%d octets suivent le RIP." % (size - rip["end"]))
+            rep.check(WARN, "Random Index Pack", "Data after the RIP", "%d bytes follow the RIP." % (size - rip["end"]))
         if badp:
-            rep.check(FAIL, "Random Index Pack", "%d entree(s) du RIP ne pointent vers aucune partition" % len(badp))
-            rep.issue("RIP", "Entrees RIP invalides : %s" % badp[:5], offset=rip["offset"])
+            rep.check(FAIL, "Random Index Pack", "%d RIP entry(ies) point to no partition" % len(badp))
+            rep.issue("RIP", "Invalid RIP entries: %s" % badp[:5], offset=rip["offset"])
         elif len(rip["pairs"]) != len(parts):
-            rep.check(WARN, "Random Index Pack", "RIP : %d entrees pour %d partitions" % (len(rip["pairs"]), len(parts)))
+            rep.check(WARN, "Random Index Pack", "RIP: %d entries for %d partitions" % (len(rip["pairs"]), len(parts)))
         else:
-            rep.check(OK, "Random Index Pack", "RIP coherent (%d entrees)" % len(rip["pairs"]))
-    # troncature / octets illisibles
+            rep.check(OK, "Random Index Pack", "RIP consistent (%d entries)" % len(rip["pairs"]))
     if s["truncated"]:
         o, ln, av = s["truncated"]
-        rep.check(FAIL, "Structure", "Fichier tronque a l'offset %d" % o,
-                  "Un element annonce %d octets mais seuls %d restent. Le fichier est incomplet (transfert/copie interrompu)." % (ln, av))
+        rep.check(FAIL, "Structure", "File truncated at offset %d" % o,
+                  "An element announces %d bytes but only %d remain. The file is incomplete (interrupted transfer/copy)." % (ln, av))
     if s["junk"]:
         tot = sum(j[1] for j in s["junk"])
-        rep.check(FAIL, "Structure", "%d zone(s) illisible(s), %s au total" % (len(s["junk"]), human_size(tot)),
-                  "Des octets ne correspondent pas a une structure KLV valide : corruption probable.")
+        rep.check(FAIL, "Structure", "%d unreadable area(s), %s in total" % (len(s["junk"]), human_size(tot)),
+                  "Some bytes do not match a valid KLV structure: probable corruption.")
     if not s["truncated"] and not s["junk"]:
-        rep.check(OK, "Structure", "Parcours KLV complet : %d elements, aucun octet illisible, aucune troncature" % s["klv_count"])
+        rep.check(OK, "Structure", "Complete KLV walk: %d elements, no unreadable bytes, no truncation" % s["klv_count"])
 
-    # essence : comptage par piste
     ess = s["essence"]
     rows = []
     for tid, e in sorted(ess.items()):
         rows.append([tid, e["item"], e["count"], human_size(e["bytes"]), e["min"], e["max"]])
-    rep.tables["Essence MXF (elements par piste)"] = (["Piste (item/count/type/num)", "Type", "Elements", "Volume", "Min (o)", "Max (o)"], rows)
-    pics = [(t, e) for t, e in ess.items() if e["item"] == "Image"]
-    snds = [(t, e) for t, e in ess.items() if e["item"] == "Son"]
+    rep.tables["MXF essence (elements per track)"] = (["Track (item/count/type/num)", "Type", "Elements", "Volume", "Min (B)", "Max (B)"], rows)
+    pics = [(t, e) for t, e in ess.items() if e["item"] == "Picture"]
+    snds = [(t, e) for t, e in ess.items() if e["item"] == "Sound"]
     s["pic_count"] = sum(e["count"] for _, e in pics) if pics else 0
     if pics and snds:
         counts = {t: e["count"] for t, e in pics + snds}
         if len(set(counts.values())) == 1:
-            rep.check(OK, "Essence", "Image et son : meme nombre d'elements sur toutes les pistes (%d)" % s["pic_count"])
+            rep.check(OK, "Essence", "Picture and sound: same number of elements on all tracks (%d)" % s["pic_count"])
         else:
-            rep.check(FAIL, "Essence", "Nombre d'elements different entre pistes",
+            rep.check(FAIL, "Essence", "Different number of elements between tracks",
                       "; ".join("%s=%d" % kv for kv in counts.items()))
-            # localisation par content package
             pk = s["packages"]
             if pk:
                 from collections import Counter
@@ -369,11 +361,10 @@ def evaluate_structure(s, rep, fps):
                     miss = modal - p["tracks"]
                     if miss and shown < 200:
                         shown += 1
-                        rep.issue("Essence", "Content package #%d : piste(s) absente(s) %s" % (i, ", ".join(sorted(miss))),
+                        rep.issue("Essence", "Content package #%d: missing track(s) %s" % (i, ", ".join(sorted(miss))),
                                   time_s=i / fps, offset=p["offset"])
     elif pics:
-        rep.check(OK, "Essence", "%d elements image" % s["pic_count"])
-    # index
+        rep.check(OK, "Essence", "%d picture elements" % s["pic_count"])
     segs = s["index"]
     if segs:
         valid = sorted([x for x in segs if x[0] is not None])
@@ -383,32 +374,31 @@ def evaluate_structure(s, rep, fps):
             for a, b in zip(valid, valid[1:]):
                 if b[0] != a[0] + a[1]:
                     gaps += 1
-                    rep.issue("Index", "Trou/chevauchement d'index entre les positions %d et %d" % (a[0] + a[1], b[0]), offset=b[2])
+                    rep.issue("Index", "Index gap/overlap between positions %d and %d" % (a[0] + a[1], b[0]), offset=b[2])
             if gaps:
-                rep.check(FAIL, "Index", "%d trou(s) ou chevauchement(s) dans la table d'index" % gaps)
+                rep.check(FAIL, "Index", "%d gap(s) or overlap(s) in the index table" % gaps)
             if s["pic_count"] and total != s["pic_count"]:
-                rep.check(FAIL, "Index", "Index : %d unites d'edition, essence : %d images" % (total, s["pic_count"]),
-                          "La table d'index ne couvre pas exactement les images presentes : images manquantes ou index errone.")
-                rep.issue("Index", "Index (%d) != nombre d'images (%d)" % (total, s["pic_count"]))
+                rep.check(FAIL, "Index", "Index: %d edit units, essence: %d pictures" % (total, s["pic_count"]),
+                          "The index table does not exactly cover the pictures present: missing pictures or wrong index.")
+                rep.issue("Index", "Index (%d) != number of pictures (%d)" % (total, s["pic_count"]))
             elif not gaps:
-                rep.check(OK, "Index", "Index continu : %d segments couvrant %d unites d'edition" % (len(segs), total))
+                rep.check(OK, "Index", "Continuous index: %d segments covering %d edit units" % (len(segs), total))
         else:
-            rep.check(INFO, "Index", "%d segment(s) d'index (CBR ou duree non lisible), couverture non verifiee" % len(segs))
+            rep.check(INFO, "Index", "%d index segment(s) (CBR or unreadable duration), coverage not verified" % len(segs))
     else:
-        rep.check(WARN, "Index", "Aucune table d'index trouvee",
-                  "Sans index, le positionnement dans le fichier est lent voire impossible dans certains outils.")
-    # tableau partitions
+        rep.check(WARN, "Index", "No index table found",
+                  "Without an index, seeking in the file is slow or impossible in some tools.")
     prow = [[p["n"], p["kind"], PART_STATUS.get(p["status"], p["status"]), p["offset"], "%d.%d" % (p["major"], p["minor"]),
              p["body_sid"], p["idx_sid"]] for p in parts]
-    rep.tables["Partitions"] = (["#", "Type", "Etat", "Offset", "Version", "BodySID", "IndexSID"], prow)
+    rep.tables["Partitions"] = (["#", "Type", "State", "Offset", "Version", "BodySID", "IndexSID"], prow)
 
 
-# ------------------------------------------------------------- analyse flux
-def analyze_streams(path, ffprobe, rep, progress, start_tc, fps_hint):
+# ----------------------------------------------------------- stream analysis
+def analyze_streams(path, ffprobe, rep, progress):
     r = run([ffprobe, "-v", "error", "-show_format", "-show_streams", "-of", "json", path])
     if r.returncode != 0 or not r.stdout.strip():
-        rep.check(FAIL, "Lecture", "ffprobe n'arrive pas a ouvrir le fichier", r.stderr.strip()[:2000])
-        rep.issue("Lecture", "ffprobe : " + r.stderr.strip()[:300])
+        rep.check(FAIL, "Reading", "ffprobe cannot open the file", r.stderr.strip()[:2000])
+        rep.issue("Reading", "ffprobe: " + r.stderr.strip()[:300])
         return None
     meta = json.loads(r.stdout)
     fmt, streams = meta.get("format", {}), meta.get("streams", [])
@@ -421,13 +411,13 @@ def analyze_streams(path, ffprobe, rep, progress, start_tc, fps_hint):
         if s["codec_type"] == "video":
             d = "%s %sx%s %s fps %s" % (s.get("codec_name"), s.get("width"), s.get("height"), s.get("r_frame_rate"), s.get("field_order", ""))
         elif s["codec_type"] == "audio":
-            d = "%s %s Hz %s canal(aux) %s bits" % (s.get("codec_name"), s.get("sample_rate"), s.get("channels"), s.get("bits_per_sample", ""))
+            d = "%s %s Hz %s channel(s) %s bits" % (s.get("codec_name"), s.get("sample_rate"), s.get("channels"), s.get("bits_per_sample", ""))
         else:
             d = s.get("codec_name", "")
         rows.append([s["index"], s["codec_type"], d, s.get("duration", ""), s.get("tags", {}).get("timecode", "")])
-    rep.tables["Flux (ffprobe)"] = (["#", "Type", "Description", "Duree (s)", "Timecode"], rows)
+    rep.tables["Streams (ffprobe)"] = (["#", "Type", "Description", "Duration (s)", "Timecode"], rows)
     if not vids:
-        rep.check(FAIL, "Flux", "Aucun flux video detecte")
+        rep.check(FAIL, "Streams", "No video stream detected")
         return meta
     v = vids[0]
     fps = fps_of(v.get("r_frame_rate", "25/1"))
@@ -438,17 +428,17 @@ def analyze_streams(path, ffprobe, rep, progress, start_tc, fps_hint):
             break
     startf, drop = (tc_to_frames(tc, fps) if tc else (0, False))
     rep.info.update(video="%s %sx%s %s fps %s" % (v.get("codec_name"), v.get("width"), v.get("height"), v.get("r_frame_rate"), v.get("field_order", "")),
-                    audio_streams=len(auds), start_timecode=tc or "(non trouve, 00:00:00:00 suppose)")
+                    audio_streams=len(auds), start_timecode=tc or "(not found, 00:00:00:00 assumed)")
     if tc:
-        rep.check(INFO, "Timecode", "Timecode de depart : %s" % tc)
+        rep.check(INFO, "Timecode", "Start timecode: %s" % tc)
     else:
-        rep.check(INFO, "Timecode", "Aucun timecode de depart lisible par ffprobe (00:00:00:00 suppose pour le rapport)")
+        rep.check(INFO, "Timecode", "No start timecode readable by ffprobe (00:00:00:00 assumed in the report)")
 
-    progress("   lecture des paquets video/audio...")
+    progress("   reading video/audio packets...")
     r = run([ffprobe, "-v", "error", "-show_entries", "packet=stream_index,pts_time,dts_time,duration_time,size,flags",
              "-of", "json", path])
     if r.returncode != 0:
-        rep.check(FAIL, "Paquets", "Lecture des paquets impossible", r.stderr.strip()[:2000])
+        rep.check(FAIL, "Packets", "Cannot read packets", r.stderr.strip()[:2000])
         return meta
     pk = json.loads(r.stdout).get("packets", [])
     byst = {}
@@ -471,48 +461,48 @@ def analyze_streams(path, ffprobe, rep, progress, start_tc, fps_hint):
         if d > period * 1.5:
             miss = int(round(d / period)) - 1
             missing_total += miss
-            rep.issue("Video", "%d image(s) manquante(s) entre %s et %s" % (miss, human_time(a), human_time(b)),
+            rep.issue("Video", "%d missing frame(s) between %s and %s" % (miss, human_time(a), human_time(b)),
                       time_s=a + period, tc=tcat(a + period))
         elif d < period * 0.5:
             dup += 1
-            rep.issue("Video", "Horodatage en double / images trop rapprochees a %s" % human_time(b), time_s=b, tc=tcat(b))
+            rep.issue("Video", "Duplicate timestamp / frames too close together at %s" % human_time(b), time_s=b, tc=tcat(b))
     if missing_total:
-        rep.check(FAIL, "Video", "%d image(s) manquante(s) detectee(s) (trous de PTS)" % missing_total,
-                  "La continuite temporelle video est rompue. Les positions exactes (timecode) sont dans la liste des problemes.")
+        rep.check(FAIL, "Video", "%d missing frame(s) detected (PTS gaps)" % missing_total,
+                  "Video temporal continuity is broken. Exact positions (timecode) are in the issue list.")
     if dup:
-        rep.check(FAIL, "Video", "%d horodatage(s) en double" % dup)
+        rep.check(FAIL, "Video", "%d duplicate timestamp(s)" % dup)
     if not missing_total and not dup:
-        rep.check(OK, "Video", "Continuite video parfaite : %d images, pas de trou de PTS, pas de doublon" % n)
+        rep.check(OK, "Video", "Perfect video continuity: %d frames, no PTS gap, no duplicate" % n)
     dts = [float(p["dts_time"]) for p in vp if "dts_time" in p]
     nm = sum(1 for a, b in zip(dts, dts[1:]) if b <= a)
     if nm:
-        rep.check(WARN, "Video", "%d DTS non strictement croissants" % nm)
+        rep.check(WARN, "Video", "%d non strictly increasing DTS" % nm)
     dur = float(v.get("duration", 0) or rep.info["duration"] or 0)
     expected = dur * fps
     if dur and abs(expected - n) > 0.5:
-        rep.check(WARN, "Video", "Nombre d'images (%d) different de duree x fps (%.1f)" % (n, expected))
+        rep.check(WARN, "Video", "Frame count (%d) differs from duration x fps (%.1f)" % (n, expected))
     elif dur:
-        rep.check(OK, "Video", "Nombre d'images (%d) coherent avec la duree declaree (%.3f s)" % (n, dur))
+        rep.check(OK, "Video", "Frame count (%d) consistent with the declared duration (%.3f s)" % (n, dur))
     zero = [p for p in vp if int(p.get("size", 1)) == 0]
     sizes = [int(p["size"]) for p in vp if int(p.get("size", 0)) > 0]
     if zero:
-        rep.check(FAIL, "Video", "%d paquet(s) video de taille 0" % len(zero))
+        rep.check(FAIL, "Video", "%d zero-size video packet(s)" % len(zero))
     if len(sizes) > 20:
         med = statistics.median(sizes)
         small = [p for p in vp if 0 < int(p["size"]) < med * 0.05]
         if small:
-            rep.check(INFO, "Video", "%d image(s) anormalement petite(s) (< 5 %% de la taille mediane)" % len(small),
-                      "Le plus souvent des images noires/unies tres compressees (debut, fondu). A verifier visuellement aux timecodes listes ; "
-                      "ce n'est une erreur que si le decodage signale aussi un probleme.")
+            rep.check(INFO, "Video", "%d abnormally small frame(s) (< 5%% of the median size)" % len(small),
+                      "Most often black/flat frames that compress very well (start, fades). Check visually at the listed timecodes; "
+                      "it is only an error if decoding also reports a problem.")
             for p in small[:30]:
                 t = float(p.get("pts_time", 0))
-                rep.issue("Video", "Image anormalement petite (%s o, mediane %d o)" % (p["size"], med), time_s=t, tc=tcat(t))
+                rep.issue("Video", "Abnormally small frame (%s B, median %d B)" % (p["size"], med), time_s=t, tc=tcat(t))
     corrupt = [p for p in vp if "C" in p.get("flags", "")]
     if corrupt:
-        rep.check(FAIL, "Video", "%d paquet(s) marque(s) corrompu(s) par le demuxer" % len(corrupt))
+        rep.check(FAIL, "Video", "%d packet(s) flagged corrupt by the demuxer" % len(corrupt))
         for p in corrupt[:50]:
             t = float(p.get("pts_time", 0))
-            rep.issue("Video", "Paquet corrompu", time_s=t, tc=tcat(t))
+            rep.issue("Video", "Corrupt packet", time_s=t, tc=tcat(t))
 
     # --- audio
     vdur = pts[-1] + period - pts[0] if pts else 0
@@ -522,23 +512,23 @@ def analyze_streams(path, ffprobe, rep, progress, start_tc, fps_hint):
         for (a, da), (b, _) in zip(ap, ap[1:]):
             if abs(b - (a + da)) > 0.001 and da > 0:
                 gaps += 1
-                kind = "trou" if b > a + da else "chevauchement"
+                kind = "gap" if b > a + da else "overlap"
                 if gaps <= 20:
-                    rep.issue("Audio", "Piste audio #%d : %s de %.1f ms a %s" % (s["index"], kind, abs(b - a - da) * 1000, human_time(a + da)),
+                    rep.issue("Audio", "Audio track #%d: %s of %.1f ms at %s" % (s["index"], kind, abs(b - a - da) * 1000, human_time(a + da)),
                               time_s=a + da, tc=tcat(a + da))
         ad = (ap[-1][0] + ap[-1][1] - ap[0][0]) if ap else 0
         if gaps:
-            rep.check(FAIL, "Audio", "Piste audio #%d : %d discontinuite(s) de paquets" % (s["index"], gaps))
+            rep.check(FAIL, "Audio", "Audio track #%d: %d packet discontinuity(ies)" % (s["index"], gaps))
         elif abs(ad - vdur) > period * 1.01 and vdur:
-            rep.check(WARN, "Audio", "Piste audio #%d : duree %.3f s != video %.3f s" % (s["index"], ad, vdur))
+            rep.check(WARN, "Audio", "Audio track #%d: duration %.3f s != video %.3f s" % (s["index"], ad, vdur))
         else:
-            rep.check(OK, "Audio", "Piste audio #%d : continue, %d paquets, duree alignee sur la video" % (s["index"], len(ap)))
+            rep.check(OK, "Audio", "Audio track #%d: continuous, %d packets, duration aligned with video" % (s["index"], len(ap)))
     return dict(fps=fps, start=startf, drop=drop, video_packets=n)
 
 
-# ------------------------------------------------------------------ decodage
-def decode_test(path, ffmpeg, rep, progress, fps, start, drop, vpackets):
-    progress("   decodage complet (peut etre long)...")
+# ------------------------------------------------------------------ decoding
+def decode_test(path, ffmpeg, rep, progress, vpackets):
+    progress("   full decode (may take a while)...")
     r = run([ffmpeg, "-v", "warning", "-nostats", "-progress", "pipe:1", "-i", path, "-map", "0", "-f", "null", "-"])
     frames = None
     for line in r.stdout.splitlines():
@@ -557,27 +547,27 @@ def decode_test(path, ffmpeg, rep, progress, fps, start, drop, vpackets):
             continue
         errs[line] = errs.get(line, 0) + 1
     if benign:
-        rep.check(INFO, "Decodage", "%d message(s) benin(s) ignore(s) (disposition des canaux audio devinee : mono)" % benign)
+        rep.check(INFO, "Decoding", "%d harmless message(s) ignored (audio channel layout guessed as mono)" % benign)
     if r.returncode != 0:
-        rep.check(FAIL, "Decodage", "ffmpeg a echoue (code %d)" % r.returncode)
+        rep.check(FAIL, "Decoding", "ffmpeg failed (code %d)" % r.returncode)
     if errs:
         total = sum(errs.values())
-        rep.check(FAIL, "Decodage", "%d message(s) d'erreur/avertissement au decodage" % total,
-                  "Voir la liste des problemes. Cela indique des donnees corrompues ou non conformes.")
+        rep.check(FAIL, "Decoding", "%d error/warning message(s) during decoding" % total,
+                  "See the issue list. This indicates corrupted or non-compliant data.")
         for line, c in list(errs.items())[:60]:
-            rep.issue("Decodage", "%s%s" % (line, " (x%d)" % c if c > 1 else ""))
+            rep.issue("Decoding", "%s%s" % (line, " (x%d)" % c if c > 1 else ""))
     elif r.returncode == 0:
-        rep.check(OK, "Decodage", "Decodage complet de toutes les pistes sans aucune erreur")
+        rep.check(OK, "Decoding", "Full decode of all tracks without any error")
     if frames is not None and vpackets:
         if frames != vpackets:
-            rep.check(FAIL, "Decodage", "Images decodees (%d) != paquets video (%d)" % (frames, vpackets),
-                      "Des images n'ont pas pu etre decodees.")
-            rep.issue("Decodage", "%d image(s) en moins apres decodage" % (vpackets - frames))
+            rep.check(FAIL, "Decoding", "Decoded frames (%d) != video packets (%d)" % (frames, vpackets),
+                      "Some frames could not be decoded.")
+            rep.issue("Decoding", "%d frame(s) fewer after decoding" % (vpackets - frames))
         else:
-            rep.check(OK, "Decodage", "Toutes les images sont decodees (%d / %d)" % (frames, vpackets))
+            rep.check(OK, "Decoding", "All frames decoded (%d / %d)" % (frames, vpackets))
 
 
-# -------------------------------------------------------------------- rapport
+# -------------------------------------------------------------------- report
 CSS = """body{font-family:Segoe UI,Arial,sans-serif;margin:0;background:#f4f6f8;color:#1c2733}
 .w{max-width:1000px;margin:0 auto;padding:24px 16px}h1{margin:0 0 4px}h2{margin-top:32px;border-bottom:2px solid #d6dde4;padding-bottom:4px}
 .sub{color:#5b6b7a;font-size:14px}.banner{border-radius:10px;padding:18px 22px;margin:20px 0;color:#fff;font-size:20px;font-weight:600}
@@ -589,49 +579,49 @@ th{background:#e8edf2}.tag{display:inline-block;min-width:44px;text-align:center
 .card b{display:block;font-size:20px}.foot{color:#7a8794;font-size:12px;margin-top:30px}"""
 
 
-def render_html(rep, meta, path):
+def render_html(rep, meta):
     e = html.escape
     v = rep.verdict()
-    text = {OK: ("FICHIER INTEGRE", "Aucune anomalie bloquante detectee."),
-            WARN: ("INTEGRE AVEC RESERVES", "Aucune corruption averee, mais des points meritent attention (voir ci-dessous)."),
-            FAIL: ("ANOMALIES DETECTEES", "Le fichier presente des problemes d'integrite. Detail et localisation ci-dessous.")}[v]
+    text = {OK: ("FILE IS INTACT", "No blocking anomaly detected."),
+            WARN: ("INTACT WITH RESERVATIONS", "No proven corruption, but some points deserve attention (see below)."),
+            FAIL: ("ANOMALIES DETECTED", "The file shows integrity problems. Details and locations below.")}[v]
     nf = sum(1 for c in rep.checks if c["level"] == FAIL)
     nw = sum(1 for c in rep.checks if c["level"] == WARN)
-    o = ["<!doctype html><html lang='fr'><head><meta charset='utf-8'><title>Rapport MXF - %s</title><style>%s</style></head><body><div class='w'>" % (e(meta["file"]), CSS)]
-    o.append("<h1>Rapport d'integrite MXF</h1><div class='sub'>%s</div>" % e(meta["file"]))
-    o.append("<div class='banner %s'>%s<small>%s %d erreur(s), %d avertissement(s).</small></div>" % (v, text[0], e(text[1]), nf, nw))
-    cards = [("Taille", meta["size"]), ("Duree", rep.info.get("duration_h", "")), ("Video", rep.info.get("video", "")),
-             ("Images", rep.info.get("video_packets", "")), ("Pistes audio", rep.info.get("audio_streams", "")),
-             ("Timecode debut", rep.info.get("start_timecode", ""))]
+    o = ["<!doctype html><html lang='en'><head><meta charset='utf-8'><title>MXF report - %s</title><style>%s</style></head><body><div class='w'>" % (e(meta["file"]), CSS)]
+    o.append("<h1>MXF integrity report</h1><div class='sub'>%s</div>" % e(meta["file"]))
+    o.append("<div class='banner %s'>%s<small>%s %d error(s), %d warning(s).</small></div>" % (v, text[0], e(text[1]), nf, nw))
+    cards = [("Size", meta["size"]), ("Duration", rep.info.get("duration_h", "")), ("Video", rep.info.get("video", "")),
+             ("Frames", rep.info.get("video_packets", "")), ("Audio tracks", rep.info.get("audio_streams", "")),
+             ("Start timecode", rep.info.get("start_timecode", ""))]
     o.append("<div class='cards'>%s</div>" % "".join("<div class='card'>%s<b>%s</b></div>" % (e(k), e(str(x))) for k, x in cards if x != ""))
-    o.append("<h2>Resultat des controles</h2><table><tr><th>Statut</th><th>Categorie</th><th>Controle</th></tr>")
+    o.append("<h2>Check results</h2><table><tr><th>Status</th><th>Category</th><th>Check</th></tr>")
     order = {FAIL: 0, WARN: 1, INFO: 2, OK: 3}
     for c in sorted(rep.checks, key=lambda c: order[c["level"]]):
         d = "<div class='det'>%s</div>" % e(c["detail"]) if c["detail"] else ""
         o.append("<tr><td><span class='tag %s'>%s</span></td><td>%s</td><td>%s%s</td></tr>" % (c["level"], c["level"], e(c["category"]), e(c["title"]), d))
     o.append("</table>")
-    o.append("<h2>Liste des problemes localises (%d)</h2>" % len(rep.issues))
+    o.append("<h2>Located issues (%d)</h2>" % len(rep.issues))
     if rep.issues:
-        o.append("<table><tr><th>Categorie</th><th>Temps</th><th>Timecode</th><th>Offset fichier</th><th>Description</th></tr>")
+        o.append("<table><tr><th>Category</th><th>Time</th><th>Timecode</th><th>File offset</th><th>Description</th></tr>")
         for i in rep.issues[:1000]:
             o.append("<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>" % (
                 e(i["category"]), human_time(i["time"]) if i["time"] is not None else "", e(i["timecode"] or ""),
                 i["offset"] if i["offset"] is not None else "", e(i["message"])))
         if len(rep.issues) > 1000:
-            o.append("<tr><td colspan=5>... %d autres dans le JSON</td></tr>" % (len(rep.issues) - 1000))
+            o.append("<tr><td colspan=5>... %d more in the JSON</td></tr>" % (len(rep.issues) - 1000))
         o.append("</table>")
     else:
-        o.append("<p>Aucun probleme.</p>")
+        o.append("<p>No issue.</p>")
     for title, (hdr, rows) in rep.tables.items():
         o.append("<h2>%s</h2><table><tr>%s</tr>" % (e(title), "".join("<th>%s</th>" % e(h) for h in hdr)))
         for r in rows[:300]:
             o.append("<tr>%s</tr>" % "".join("<td>%s</td>" % e(str(x)) for x in r))
         o.append("</table>")
-    o.append("<h2>Identification du fichier</h2><table>")
+    o.append("<h2>File identification</h2><table>")
     for k in ("file", "size_bytes", "sha256", "analyzed_at", "tool"):
         if k in meta:
             o.append("<tr><th>%s</th><td><code>%s</code></td></tr>" % (e(k), e(str(meta[k]))))
-    o.append("</table><div class='foot'>Genere par AdrusMxfAnalyzer %s. Lecture des offsets : en octets depuis le debut de la header partition.</div></div></body></html>" % VERSION)
+    o.append("</table><div class='foot'>Generated by AdrusMxfAnalyzer %s. Offsets are in bytes from the start of the header partition.</div></div></body></html>" % VERSION)
     return "".join(o)
 
 
@@ -647,67 +637,67 @@ def sha256(path, progress):
             h.update(b)
             done += len(b)
             if time.time() - last > 2:
-                progress("   sha256 : %d%%" % (done * 100 // size))
+                progress("   sha256: %d%%" % (done * 100 // size))
                 last = time.time()
     return h.hexdigest()
 
 
 def main():
-    ap = argparse.ArgumentParser(description="AdrusMxfAnalyzer - controle d'integrite MXF")
+    ap = argparse.ArgumentParser(description="AdrusMxfAnalyzer - MXF integrity checker")
     ap.add_argument("file")
-    ap.add_argument("-o", "--output", help="dossier de sortie (defaut : a cote du fichier)")
-    ap.add_argument("--no-decode", action="store_true", help="saute le decodage complet (plus rapide)")
-    ap.add_argument("--no-hash", action="store_true", help="saute le calcul SHA-256")
-    ap.add_argument("--open", action="store_true", help="ouvre le rapport HTML a la fin")
-    ap.add_argument("--tools-dir", help="dossier contenant ffmpeg et ffprobe")
+    ap.add_argument("-o", "--output", help="output folder (default: next to the file)")
+    ap.add_argument("--no-decode", action="store_true", help="skip the full decode (much faster, less thorough)")
+    ap.add_argument("--no-hash", action="store_true", help="skip the SHA-256 computation")
+    ap.add_argument("--open", action="store_true", help="open the HTML report when done")
+    ap.add_argument("--tools-dir", help="folder containing ffmpeg and ffprobe")
     a = ap.parse_args()
     if not os.path.isfile(a.file):
-        sys.exit("Fichier introuvable : %s" % a.file)
+        sys.exit("File not found: %s" % a.file)
     ffprobe, ffmpeg = find_tool("ffprobe", a.tools_dir), find_tool("ffmpeg", a.tools_dir)
     if not ffprobe or not ffmpeg:
-        sys.exit("ffmpeg/ffprobe introuvables dans le PATH (voir README, option --tools-dir).")
+        sys.exit("ffmpeg/ffprobe not found in the PATH (see README, option --tools-dir).")
     progress = lambda m: print(m, flush=True)
     rep = Report()
     t0 = time.time()
     size = os.path.getsize(a.file)
     print("AdrusMxfAnalyzer %s - %s (%s)" % (VERSION, os.path.basename(a.file), human_size(size)))
 
-    progress("[1/4] Flux et continuite (ffprobe)")
-    st = analyze_streams(a.file, ffprobe, rep, progress, None, 25)
+    progress("[1/4] Streams and continuity (ffprobe)")
+    st = analyze_streams(a.file, ffprobe, rep, progress)
     fps = st["fps"] if isinstance(st, dict) and "fps" in st else 25.0
     rep.info["duration_h"] = human_time(rep.info.get("duration", 0))
-    progress("[2/4] Structure MXF (partitions, essence, index)")
+    progress("[2/4] MXF structure (partitions, essence, index)")
     s = analyze_structure(a.file, rep, progress)
     if s:
         evaluate_structure(s, rep, fps)
         vp = rep.info.get("video_packets")
         if vp and s.get("pic_count") and vp != s["pic_count"]:
-            rep.check(FAIL, "Essence", "Images dans l'essence MXF (%d) != images vues par ffprobe (%d)" % (s["pic_count"], vp))
+            rep.check(FAIL, "Essence", "Pictures in the MXF essence (%d) != pictures seen by ffprobe (%d)" % (s["pic_count"], vp))
     if not a.no_decode and isinstance(st, dict) and "fps" in st:
-        progress("[3/4] Decodage complet")
-        decode_test(a.file, ffmpeg, rep, progress, fps, st["start"], st["drop"], st["video_packets"])
+        progress("[3/4] Full decode")
+        decode_test(a.file, ffmpeg, rep, progress, st["video_packets"])
     else:
-        progress("[3/4] Decodage saute")
+        progress("[3/4] Decode skipped")
     digest = None if a.no_hash else sha256(a.file, progress)
-    meta = dict(file=os.path.basename(a.file), size="%s" % human_size(size), size_bytes=size, sha256=digest or "(non calcule)",
+    meta = dict(file=os.path.basename(a.file), size="%s" % human_size(size), size_bytes=size, sha256=digest or "(not computed)",
                 analyzed_at=datetime.datetime.now().isoformat(timespec="seconds"), tool="AdrusMxfAnalyzer %s" % VERSION)
     out = a.output or os.path.dirname(os.path.abspath(a.file))
     os.makedirs(out, exist_ok=True)
-    base = os.path.join(out, os.path.splitext(os.path.basename(a.file))[0][:80] + "_rapport")
-    progress("[4/4] Ecriture du rapport")
+    base = os.path.join(out, os.path.splitext(os.path.basename(a.file))[0][:80] + "_report")
+    progress("[4/4] Writing the report")
     with open(base + ".html", "w", encoding="utf-8") as f:
-        f.write(render_html(rep, meta, a.file))
+        f.write(render_html(rep, meta))
     with open(base + ".json", "w", encoding="utf-8") as f:
         json.dump(dict(meta=meta, verdict=rep.verdict(), info=rep.info, checks=rep.checks, issues=rep.issues,
                        tables={k: dict(headers=h, rows=r) for k, (h, r) in rep.tables.items()}), f, indent=1, ensure_ascii=False, default=str)
     v = rep.verdict()
-    print("\n=== %s === %d erreur(s), %d avertissement(s), %d probleme(s) localise(s) en %.0f s" % (
-        {OK: "INTEGRE", WARN: "INTEGRE AVEC RESERVES", FAIL: "ANOMALIES"}[v],
+    print("\n=== %s === %d error(s), %d warning(s), %d located issue(s) in %.0f s" % (
+        {OK: "INTACT", WARN: "INTACT WITH RESERVATIONS", FAIL: "ANOMALIES"}[v],
         sum(c["level"] == FAIL for c in rep.checks), sum(c["level"] == WARN for c in rep.checks), len(rep.issues), time.time() - t0))
     for c in rep.checks:
         if c["level"] in (FAIL, WARN):
-            print("  [%s] %s : %s" % (c["level"], c["category"], c["title"]))
-    print("Rapport : %s.html" % base)
+            print("  [%s] %s: %s" % (c["level"], c["category"], c["title"]))
+    print("Report: %s.html" % base)
     if a.open:
         try:
             os.startfile(base + ".html")
